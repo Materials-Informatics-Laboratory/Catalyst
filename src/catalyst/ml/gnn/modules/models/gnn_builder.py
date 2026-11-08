@@ -149,11 +149,18 @@ def attach_equivariant_input_aliases(data):
                 data.num_nodes = int(value.size(0))
 
     if _has_attr(data, "pos") and _has_attr(data, "edge_index") and not _has_attr(data, "shifts"):
-        data.shifts = torch.zeros(
-            (data.edge_index.size(1), 3),
-            dtype=torch.long,
-            device=data.edge_index.device,
+        # Image shifts must NOT be invented for periodic graphs. A zero-shift
+        # fallback would silently turn boundary-spanning edges into long bonds.
+        # Equivariant geometry routines reject missing periodic shifts explicitly.
+        periodic = _has_attr(data, "pbc") and bool(
+            torch.as_tensor(data.pbc, dtype=torch.bool).any().item()
         )
+        if not periodic:
+            data.shifts = torch.zeros(
+                (data.edge_index.size(1), 3),
+                dtype=torch.long,
+                device=data.edge_index.device,
+            )
 
     return data
 
@@ -348,9 +355,19 @@ class GNNBuilder(nn.Module):
             )
 
         data = self.encoder(data)
+        if isinstance(self.processor, (ScalarProcessor, OrderProcessor)) and _has_attr(data, "h_1"):
+            # A reused Data object may still contain h_scalar from its previous
+            # forward. Refresh it BEFORE the processor too, or the initial
+            # attach_hidden_aliases() would overwrite the new encoder output.
+            data.h_scalar = data.h_1
         data = attach_hidden_aliases(data)
 
         data = self.processor(data)
+        if isinstance(self.processor, (ScalarProcessor, OrderProcessor)) and _has_attr(data, "h_1"):
+            # These processors update h_1; the encoder-era h_scalar is stale.
+            # Equivariant processors update h_scalar instead and must retain
+            # that tensor as the authoritative node representation.
+            data.h_scalar = data.h_1
         data = attach_hidden_aliases(data)
         data = backfill_legacy_hidden_names(data)
         return data

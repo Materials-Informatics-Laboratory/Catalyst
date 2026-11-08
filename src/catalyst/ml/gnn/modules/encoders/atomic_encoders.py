@@ -289,7 +289,18 @@ class AtomicGraphEncoder(nn.Module):
         if data.h_2.dim() > 2:
             data.h_2 = data.h_2.reshape(data.h_2.size(0), -1)
 
-        x_ang = _first_attr(data, "x_ang", "x_3", required=False)
+        # Raw angle fields are authoritative for native Atomic_Graph_Data.
+        # A cached x_3 alias may outlive x_ang when the same graph is reused.
+        x_ang = (
+            _first_attr(data, "x_ang", required=False)
+            if isinstance(data, Atomic_Graph_Data)
+            else _first_attr(data, "x_ang", "x_3", required=False)
+        )
+        # Optional decoded fields must never survive an angle-present ->
+        # angle-absent forward on a reused mutable graph.
+        data.h_3 = None
+        data.h_ang = None
+        data.h_a_edge = None
         if x_ang is not None:
             if self.dihedral:
                 mask_dih_ang = _first_attr(data, "mask_dih_ang", required=False)
@@ -376,6 +387,12 @@ class GenericFeatureEncoder(nn.Module):
     def _ensure_mlp(self, attr_name: str, in_dim: int, device) -> nn.Sequential:
         module = getattr(self, attr_name)
         if module is None:
+            if getattr(self, "_optimizer_finalized", False):
+                raise RuntimeError(
+                    f"Cannot lazily create {attr_name} after optimizer construction. "
+                    "Specify feature dimensions when building GenericFeatureEncoder, "
+                    "or perform a representative warmup forward before set_optimizer_()."
+                )
             module = self._make_mlp(in_dim).to(device)
             setattr(self, attr_name, module)
         return module
@@ -427,7 +444,11 @@ class GenericFeatureEncoder(nn.Module):
 
         x_1 = _first_attr(data, "node_G", "x_1")
         x_2 = _first_attr(data, "node_A", "x_2")
-        x_3 = _first_attr(data, "edge_A", "x_3", required=False)
+        x_3 = (
+            _first_attr(data, "edge_A", required=False)
+            if isinstance(data, Generic_Graph_Data)
+            else _first_attr(data, "edge_A", "x_3", required=False)
+        )
 
         x_1 = _as_column_if_scalar(x_1)
         x_2 = self._basis_expand_if_scalar(x_2)
@@ -437,6 +458,9 @@ class GenericFeatureEncoder(nn.Module):
 
         data.h_1 = embed_1(x_1)
         data.h_2 = embed_2(x_2)
+        data.h_3 = None
+        data.h_ang = None
+        data.h_a_edge = None
 
         if data.h_1.dim() != 2:
             raise RuntimeError(f"GenericFeatureEncoder produced h_1 with shape {tuple(data.h_1.shape)}; expected [N, dim].")

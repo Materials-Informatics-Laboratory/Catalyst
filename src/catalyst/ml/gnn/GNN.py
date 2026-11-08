@@ -285,6 +285,20 @@ class GNN:
         self.optimizer_state = optimizer_state
 
     def set_optimizer_(self, parameters):
+        # GenericFeatureEncoder may create trainable MLPs on its first forward.
+        # An optimizer constructed first would silently omit those parameters.
+        from .modules.encoders.atomic_encoders import GenericFeatureEncoder
+        generic_encoders = [
+            module for module in self.model.modules()
+            if isinstance(module, GenericFeatureEncoder)
+        ]
+        for module in generic_encoders:
+            if module.embed_g_node is None or module.embed_a_node is None:
+                raise RuntimeError(
+                    "GenericFeatureEncoder has uninitialized trainable input MLPs. "
+                    "Supply x1_dim/x2_dim or run a representative forward "
+                    "before constructing the optimizer."
+                )
         params_group = parameters["model_dict"]["optimizer_params"]["params_group"]
         params_group["params"] = self.model.parameters()
         try:
@@ -294,6 +308,8 @@ class GNN:
             # serializable configuration dictionary.
             params_group.pop("params", None)
 
+        for module in generic_encoders:
+            module._optimizer_finalized = True
         optimizer_to(self.optimizer, self.device)
 
         use_amp = bool(parameters.get("device_dict", {}).get("use_amp", False))

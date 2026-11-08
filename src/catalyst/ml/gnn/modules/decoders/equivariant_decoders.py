@@ -337,6 +337,13 @@ def get_edge_geometry(
     if has_attr(data, "shifts"):
         shifts = data.shifts.to(device=pos.device, dtype=pos.dtype)
     else:
+        if has_attr(data, "pbc") and bool(
+            torch.as_tensor(data.pbc, dtype=torch.bool).any().item()
+        ):
+            raise ValueError(
+                "Periodic edge geometry requires data.shifts [E, 3]. "
+                "Build image-aware graph edges; zero shifts are only safe for nonperiodic graphs."
+            )
         shifts = torch.zeros((data.edge_index.size(1), 3), dtype=pos.dtype, device=pos.device)
 
     cell = _cell_per_edge(data, edge_batch)
