@@ -256,6 +256,10 @@ class GNN:
             for model_key, model_value in value.items():
                 if model_key in {"model", "optimizer", "scheduler", "loss_fn"}:
                     continue
+                if model_key == "structured_task" and not isinstance(model_value, dict):
+                    from dataclasses import asdict
+                    model_dict[model_key] = asdict(model_value)
+                    continue
                 if model_key == "optimizer_params" and isinstance(model_value, dict):
                     opt_cfg = {}
                     for opt_key, opt_value in model_value.items():
@@ -863,6 +867,13 @@ class GNN:
         return prediction_kwargs_from_parameters(parameters)
 
     def _accumulate_predictions(self, pred, data, parameters, return_y=True, loss_tag=None):
+        task = parameters["model_dict"].get("structured_task")
+        if isinstance(task, dict):
+            from .structured import StructuredNodeTask
+            task = StructuredNodeTask(**task)
+        if task is not None:
+            preds, y, vec = task.validate(pred, data, return_y=return_y)
+            return (preds, y, vec) if return_y else (preds, vec)
         return accumulate_predictions_from_parameters(
             pred,
             data,
@@ -927,7 +938,10 @@ class GNN:
             custom = None
 
         loss_params = parameters["model_dict"]["loss_params"]
-
+        if custom is None:
+            custom = parameters["model_dict"].get("loss_fn")
+        if parameters["model_dict"].get("structured_task") is not None and custom is None:
+            raise ValueError("Structured task requires a data-aware loss_fn")
         if custom is not None:
             return custom
 
@@ -988,7 +1002,13 @@ class GNN:
             loss_total = loss_total + batch_loss.detach().to(dtype=torch.float64)
             batch_count += 1
 
+            if parameters["model_dict"].get("check_finite_loss", False) and not torch.isfinite(batch_loss):
+                raise FloatingPointError("Nonfinite batch loss")
             self.scaler.scale(batch_loss).backward()
+            clip = parameters["model_dict"].get("gradient_clip_norm")
+            if clip is not None:
+                self.scaler.unscale_(self.optimizer)
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), float(clip), error_if_nonfinite=True)
             self.scaler.step(self.optimizer)
             self.scaler.update()
 
@@ -1072,7 +1092,7 @@ class GNN:
                 "pred": values[0],
                 "y": values[1],
                 "loss": values[2],
-                "loss_fn": parameters["model_dict"]["accumulate_loss"],
+                "loss_fn": parameters["model_dict"].get("accumulate_loss", "structured"),
                 "vec": bool(vec),
             }
             if parameters["device_dict"].get("run_ddp", False):

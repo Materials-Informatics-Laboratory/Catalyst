@@ -27,3 +27,6 @@ __all__ = [
     "get_edge_batch",
     "get_edge_geometry",
 ]
+
+from .cartesian import CartesianEquivariantStack, CartesianLayer, invariant_features
+__all__ += ["CartesianEquivariantStack", "CartesianLayer", "invariant_features"]

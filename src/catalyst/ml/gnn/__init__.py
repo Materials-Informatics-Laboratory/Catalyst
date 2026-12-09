@@ -74,3 +74,6 @@ __all__ = [
     "build_generic_feature_model",
     "build_straight_through_model",
 ]
+
+from .structured import StructuredNodeTask
+__all__ += ["StructuredNodeTask"]

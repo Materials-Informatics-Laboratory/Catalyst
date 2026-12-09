@@ -472,6 +472,7 @@ class EGNNStack(nn.Module):
         pos = data.pos
         edge_attr = self._get_edge_attr(data)
 
+        traces = []
         for layer in self.layers:
             edge_vec, edge_dist, _ = get_edge_geometry(
                 data,
@@ -489,6 +490,8 @@ class EGNNStack(nn.Module):
                 edge_attr=edge_attr,
             )
 
+            if getattr(self, "capture_layers", False): traces.append(h)
+        if getattr(self, "capture_layers", False): data.layer_invariants = traces
         data.h_scalar = h
         data.h_1 = h
 

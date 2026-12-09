@@ -459,6 +459,16 @@ def _lazy_import_default_components():
     }
 
 
+def _configure_directional_encoder(equivariant_type, encoder_kwargs, processor_kwargs):
+    """Keep stock encoder vector width consistent with Cartesian backends."""
+    if str(equivariant_type).lower() in {"scalar_vector", "painn", "scalar_vector_tensor", "tensor_product", "many_body"}:
+        width=int(processor_kwargs.get("vector_channels",16))
+        if "vector_channels" in encoder_kwargs and int(encoder_kwargs["vector_channels"])!=width:
+            raise ValueError("Encoder/processor vector channel counts disagree")
+        encoder_kwargs.setdefault("vector_channels",width)
+    return encoder_kwargs
+
+
 def build_default_encoder(
     encoder_type: str,
     *,
@@ -733,6 +743,7 @@ class EquivariantGNN(GNNBuilder):
         processor_kwargs = dict(processor_kwargs or {})
         decoder_kwargs = dict(decoder_kwargs or {})
 
+        _configure_directional_encoder(equivariant_type,encoder_kwargs,processor_kwargs)
         encoder = build_default_encoder(
             "equivariant_atomic",
             dim=dim,
@@ -1002,6 +1013,8 @@ def build_gnn_builder(
     decoder_kwargs = dict(decoder_kwargs or {})
 
     if encoder is None:
+        if str(encoder_type).lower() in {"equivariant", "equivariant_atomic", "atomic_equivariant", "egnn_atomic", "equivariant_atomistic"}:
+            _configure_directional_encoder(equivariant_type,encoder_kwargs,processor_kwargs)
         encoder = build_default_encoder(
             encoder_type,
             dim=dim,

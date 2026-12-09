@@ -59,6 +59,9 @@ class EquivariantProcessor(nn.Module):
         use_precomputed_geometry: bool = False,
         trainable_rbf: bool = False,
         coord_update_scale: float = 0.1,
+        vector_channels: int = 16,
+        tensor_channels: int = 8,
+        edge_chunk_size: int = 16384,
         **kwargs,
     ):
         super().__init__()
@@ -94,10 +97,20 @@ class EquivariantProcessor(nn.Module):
                 trainable_rbf=trainable_rbf,
                 coord_update_scale=coord_update_scale,
             )
+        elif self.equivariant_type in {"cartesian_scalar", "scalar_vector", "painn", "scalar_vector_tensor", "tensor_product", "many_body"}:
+            from ..equivariant.cartesian import CartesianEquivariantStack
+            if update_pos or update_data_pos or use_precomputed_geometry:
+                raise ValueError("Cartesian processors use fixed, differentiable geometry")
+            lmax = 0 if self.equivariant_type == "cartesian_scalar" else 1 if self.equivariant_type in {"scalar_vector", "painn"} else 2
+            self.processor = CartesianEquivariantStack(dim=self.dim, num_layers=self.num_layers,
+                lmax=lmax, many_body=self.equivariant_type == "many_body", vector_channels=vector_channels,
+                tensor_channels=tensor_channels, edge_chunk_size=edge_chunk_size, hidden_dim=hidden_dim,
+                rbf_dim=rbf_dim, cutoff=cutoff, edge_attr_dim=edge_attr_dim, edge_attr_key=edge_attr_key,
+                act=act, dropout=dropout, residual=residual, norm=norm, trainable_rbf=trainable_rbf)
         else:
             raise ValueError(
                 f"Unsupported equivariant_type={equivariant_type!r}. "
-                "Currently supported: 'egnn'."
+                "Supported: egnn, cartesian_scalar, scalar_vector, scalar_vector_tensor, many_body."
             )
 
     def _ensure_hidden_aliases(self, data):

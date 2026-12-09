@@ -14,6 +14,7 @@ __all__ = [
     "CatalystParameterError",
     "GNN",
     "GNNTask",
+    "StructuredNodeTask",
     "VectorChannelAdapter",
     "GraphMultiScalarAdapter",
     "build_task_model",
@@ -34,6 +35,7 @@ def __getattr__(name):
     if name in {
         "GNN",
         "GNNTask",
+        "StructuredNodeTask",
         "VectorChannelAdapter",
         "GraphMultiScalarAdapter",
         "build_task_model",

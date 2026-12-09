@@ -171,6 +171,7 @@ class OrderProcessor(nn.Module):
     ):
         super().__init__()
 
+        self.checkpoint_convs = False
         self.dim = dim
         self.num_convs = num_convs
         self.conv_type = conv_type
@@ -246,17 +247,17 @@ class OrderProcessor(nn.Module):
 
         for layer_idx in range(self.num_convs):
             if has_3body:
-                data.h_2, data.h_3 = self.a_convs[layer_idx](
-                    data.h_2,
-                    data.edge_index_3,
-                    data.h_3,
-                )
+                if self.training and self.checkpoint_convs:
+                    from torch.utils.checkpoint import checkpoint
+                    data.h_2, data.h_3 = checkpoint(self.a_convs[layer_idx],data.h_2,data.edge_index_3,data.h_3,use_reentrant=False)
+                else:
+                    data.h_2, data.h_3 = self.a_convs[layer_idx](data.h_2,data.edge_index_3,data.h_3)
 
-            data.h_1, data.h_2 = self.g_convs[layer_idx](
-                data.h_1,
-                data.edge_index_2,
-                data.h_2,
-            )
+            if self.training and self.checkpoint_convs:
+                from torch.utils.checkpoint import checkpoint
+                data.h_1, data.h_2 = checkpoint(self.g_convs[layer_idx],data.h_1,data.edge_index_2,data.h_2,use_reentrant=False)
+            else:
+                data.h_1, data.h_2 = self.g_convs[layer_idx](data.h_1,data.edge_index_2,data.h_2)
 
         return backfill_legacy_hidden_names(data)
 
