@@ -354,19 +354,32 @@ class GNNBuilder(nn.Module):
                 clone=self.clone_gradient_input,
             )
 
+        previous_h_1 = getattr(data, "h_1", None)
+        previous_h_scalar = getattr(data, "h_scalar", None)
         data = self.encoder(data)
-        if isinstance(self.processor, (ScalarProcessor, OrderProcessor)) and _has_attr(data, "h_1"):
+        if _has_attr(data, "h_1") and (
+            isinstance(self.processor, (ScalarProcessor, OrderProcessor))
+            or (data.h_1 is not previous_h_1
+                and getattr(data, "h_scalar", None) is previous_h_scalar)
+        ):
             # A reused Data object may still contain h_scalar from its previous
             # forward. Refresh it BEFORE the processor too, or the initial
             # attach_hidden_aliases() would overwrite the new encoder output.
             data.h_scalar = data.h_1
         data = attach_hidden_aliases(data)
 
+        previous_h_1 = getattr(data, "h_1", None)
+        previous_h_scalar = getattr(data, "h_scalar", None)
         data = self.processor(data)
-        if isinstance(self.processor, (ScalarProcessor, OrderProcessor)) and _has_attr(data, "h_1"):
-            # These processors update h_1; the encoder-era h_scalar is stale.
-            # Equivariant processors update h_scalar instead and must retain
-            # that tensor as the authoritative node representation.
+        if _has_attr(data, "h_1") and (
+            isinstance(self.processor, (ScalarProcessor, OrderProcessor))
+            or (data.h_1 is not previous_h_1
+                and getattr(data, "h_scalar", None) is previous_h_scalar)
+        ):
+            # Order processors and custom h_1-only processors may replace h_1
+            # while leaving the encoder-era h_scalar alias untouched.
+            # If a custom/equivariant processor replaces h_scalar instead,
+            # preserve it as the authoritative representation, as before.
             data.h_scalar = data.h_1
         data = attach_hidden_aliases(data)
         data = backfill_legacy_hidden_names(data)

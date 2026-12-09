@@ -15,7 +15,9 @@ from catalyst.properties.chemical_properties import (
 
 def structures():
     def make(symbols):
-        return Atoms(symbols, positions=[[i * 1.2, 0., 0.] for i in range(len(symbols))], cell=[30.,30.,30.], pbc=False)
+        atoms = Atoms(symbols, cell=[30., 30., 30.], pbc=False)
+        atoms.set_positions([[i * 1.2, 0., 0.] for i in range(len(atoms))])
+        return atoms
     return make('Co2Mo2'), make('Co3'), make('Mo5'), make('Mo4')
 
 

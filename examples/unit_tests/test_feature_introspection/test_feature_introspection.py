@@ -157,3 +157,38 @@ def test_prediction_parameter_helper_matches_direct_accumulator():
     assert torch.equal(actual[0], expected[0])
     assert torch.equal(actual[1], expected[1])
     assert actual[2] == expected[2]
+
+
+class ScalarAliasProcessor(nn.Module):
+    def forward(self, data):
+        data.h_scalar = 3.0 * data.h_scalar
+        return data
+
+
+class ScalarAliasEncoder(nn.Module):
+    def forward(self, data):
+        data.h_scalar = data.x.clone()
+        return data
+
+
+def test_custom_order_processor_refreshes_aliases_on_reused_graph():
+    model = GNNBuilder(SimpleEncoder(), SimpleProcessor(), SumDecoder())
+    data = _data()
+    for scale in (1.0, 2.0):
+        data.x = scale * _data().x
+        features = model.forward_features(data)
+        assert torch.equal(features.h_1, 2.0 * data.x)
+        assert features.h_scalar is features.h_1
+        assert torch.equal(model.decode_features(features), (2.0 * data.x).sum(-1))
+        assert torch.equal(model(data), (2.0 * data.x).sum(-1))
+
+
+def test_custom_scalar_processor_preserves_updated_scalar_alias():
+    model = GNNBuilder(ScalarAliasEncoder(), ScalarAliasProcessor(), SumDecoder())
+    data = _data()
+    for scale in (1.0, 2.0):
+        data.x = scale * _data().x
+        features = model.forward_features(data)
+        assert torch.equal(features.h_1, 3.0 * data.x)
+        assert features.h_scalar is features.h_1
+        assert torch.equal(model(data), (3.0 * data.x).sum(-1))
