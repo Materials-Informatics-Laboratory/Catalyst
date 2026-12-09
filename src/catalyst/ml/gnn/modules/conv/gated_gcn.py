@@ -27,8 +27,8 @@ class GatedGCN(MessagePassing):
 
         # Calculate gated edges
         sigma_e = self.sigma(edge_attr)
-        e_prop   = scatter(src=sigma_e, index=i, dim=0,reduce=self.aggr)
-        e_gated = sigma_e / (e_prop[i] + self.eps)
+        e_prop   = scatter(src=sigma_e, index=j, dim=0, dim_size=x.size(0), reduce='sum')
+        e_gated = sigma_e / (e_prop[j] + self.eps)
 
         # Update the nodes (this utilizes the gated edges)
         out = self.propagate(edge_index, x=x, e_gated=e_gated)
@@ -73,8 +73,8 @@ class GatedGCN_v2(MessagePassing):
 
         # Calculate gated edges
         sigma_e = self.sigma(edge_attr)
-        e_sum   = scatter(src=sigma_e, index=i , dim=0)
-        e_gated = sigma_e / (e_sum[i] + self.eps)
+        e_sum   = scatter(src=sigma_e, index=j, dim=0, dim_size=x.size(0))
+        e_gated = sigma_e / (e_sum[j] + self.eps)
 
         # Update the nodes (this utilizes the gated edges)
         out = self.propagate(edge_index, x=x, e_gated=e_gated)

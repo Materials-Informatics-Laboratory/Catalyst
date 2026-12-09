@@ -82,3 +82,13 @@ def calc_reaction_enthalpy(energies, n_systems=2):
     return float(energies[0]) - sum(
         float(energy) * reference_weight for energy in energies[1:]
     )
+
+
+# Composition-balanced energetics: explicit opt-in to avoid silently changing
+# the targets of existing workflows using the historical equal-weight API.
+from .reaction_energetics import (
+    calc_reaction_enthalpy as calc_balanced_reaction_enthalpy,
+    check_stoichiometry as check_balanced_stoichiometry,
+    solve_phase_weights,
+    audit_equal_weights,
+)

@@ -74,6 +74,7 @@ class EquivariantAtomicEncoder(nn.Module):
         use_atom_features: bool = True,
         atom_feature_names: Sequence[str] = ("x_atm", "x_1", "x", "node_G"),
         initialize_vector: bool = True,
+        vector_channels: Optional[int] = None,
         z_feature_name: str = "z",
         allow_missing_z: bool = True,
         dropout: float = 0.0,
@@ -87,6 +88,8 @@ class EquivariantAtomicEncoder(nn.Module):
         self.use_atom_features = bool(use_atom_features)
         self.atom_feature_names = tuple(atom_feature_names)
         self.initialize_vector = bool(initialize_vector)
+        self.vector_channels = self.dim if vector_channels is None else int(vector_channels)
+        if self.vector_channels < 1: raise ValueError("vector_channels must be positive")
         self.z_feature_name = str(z_feature_name)
         self.allow_missing_z = bool(allow_missing_z)
 
@@ -195,7 +198,7 @@ class EquivariantAtomicEncoder(nn.Module):
         if self.initialize_vector:
             data.h_vector = torch.zeros(
                 h.size(0),
-                h.size(1),
+                self.vector_channels,
                 3,
                 device=h.device,
                 dtype=h.dtype,

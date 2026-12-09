@@ -19,7 +19,6 @@ class SODAS():
 
         device = parameters["device_dict"]["device"]
 
-        follow_batch = getattr(loader, "follow_batch", [])
         total_batches = []
 
         with torch.inference_mode():
@@ -28,31 +27,57 @@ class SODAS():
                 preds = self.model(data)
 
                 if isinstance(data, Atomic_Graph_Data):
-                    if "x_ang" in follow_batch:
-                        batch_vec = torch.cat(
-                            (data.x_atm_batch, data.x_bnd_batch, data.x_ang_batch),
-                            dim=0,
-                        )
-                    else:
-                        batch_vec = torch.cat(
-                            (data.x_atm_batch, data.x_bnd_batch),
-                            dim=0,
-                        )
-
+                    entity_names = ("x_atm", "x_bnd", "x_ang")
                 elif isinstance(data, Generic_Graph_Data):
-                    if "edge_A" in follow_batch:
-                        batch_vec = torch.cat(
-                            (data.node_G_batch, data.node_A_batch, data.edge_A_batch),
-                            dim=0,
-                        )
-                    else:
-                        batch_vec = torch.cat(
-                            (data.node_G_batch, data.node_A_batch),
-                            dim=0,
-                        )
-
+                    entity_names = ("node_G", "node_A", "edge_A")
                 else:
                     raise TypeError(f"Unsupported graph data type: {type(data)}")
+
+                # Infer the number of entity orders actually returned by the
+                # decoder, not by loader.follow_batch alone. The decoder may
+                # emit angles when follow_batch omitted them; silently pooling
+                # with the wrong-length batch vector corrupts the graph states.
+                primary = entity_names[:2]
+                lengths = []
+                batches = []
+                for name in primary:
+                    features = getattr(data, name, None)
+                    ownership = getattr(data, name + "_batch", None)
+                    if features is None or ownership is None:
+                        raise ValueError(
+                            f"SODAS requires {name} and {name}_batch; "
+                            f"set DataLoader(follow_batch={list(primary)!r})."
+                        )
+                    lengths.append(int(features.shape[0]))
+                    batches.append(ownership)
+
+                primary_count = sum(lengths)
+                decoded_count = int(preds.shape[0])
+                third_name = entity_names[2]
+                third = getattr(data, third_name, None)
+                third_count = int(third.shape[0]) if third is not None else 0
+                if decoded_count == primary_count + third_count and third_count > 0:
+                    third_batch = getattr(data, third_name + "_batch", None)
+                    if third_batch is None:
+                        raise ValueError(
+                            f"SODAS decoded {third_count} {third_name} entities, but "
+                            f"{third_name}_batch is missing. Include {third_name!r} "
+                            "in DataLoader(follow_batch=...)."
+                        )
+                    batches.append(third_batch)
+                elif decoded_count != primary_count:
+                    raise ValueError(
+                        "SODAS decoder/entity count mismatch: "
+                        f"decoded={decoded_count}, primary={primary_count}, "
+                        f"optional {third_name}={third_count}."
+                    )
+
+                batch_vec = torch.cat(batches, dim=0)
+                if batch_vec.numel() != decoded_count:
+                    raise ValueError(
+                        f"SODAS pooling count mismatch: {decoded_count} decoded "
+                        f"entities vs {batch_vec.numel()} ownership labels."
+                    )
 
                 if global_data:
                     rp = scatter_(preds, batch_vec, dim=0, reduce=self.pooling)

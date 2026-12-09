@@ -67,9 +67,22 @@ def periodic_radius_graph(pos, box, cutoff):
     - https://wiki.fysik.dtu.dk/ase/_modules/ase/neighborlist.html
     """
     num_atoms, num_dims = pos.shape
+    box = torch.as_tensor(box, dtype=pos.dtype, device=pos.device)
+    if cutoff <= 0 or not torch.isfinite(torch.as_tensor(cutoff)):
+        raise ValueError("cutoff must be positive and finite.")
+    if box.numel() != num_dims or not bool(torch.isfinite(box).all()) or not bool((box > 0).all()):
+        raise ValueError("box must contain one positive finite length per spatial dimension.")
+    if bool((box < cutoff).any()):
+        # This legacy 3x3x3 neighbor-cell search cannot include every periodic
+        # image when the cutoff exceeds a box length. Fail rather than silently
+        # omit edges or divide by zero when a cell count rounds down to zero.
+        raise ValueError(
+            "periodic_radius_graph requires cutoff <= every box dimension; "
+            "use an image-aware neighbor builder for larger cutoffs."
+        )
 
     # Determine number of cells in each dimension and the cell dimensions.
-    shape     = box.div(cutoff).to(torch.long)
+    shape     = box.div(cutoff).to(torch.long).clamp(min=1)
     cell_dims = box / shape
     num_cells = shape.prod()
     

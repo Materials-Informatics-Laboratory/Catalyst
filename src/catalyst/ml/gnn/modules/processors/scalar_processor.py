@@ -140,6 +140,7 @@ class ScalarProcessor(nn.Module):
     ):
         super().__init__()
 
+        self.checkpoint_convs = False
         self.dim = dim
         self.num_convs = num_convs
         self.conv_type = conv_type
@@ -185,11 +186,11 @@ class ScalarProcessor(nn.Module):
         self._validate_required_fields(data)
 
         for conv in self.convs:
-            data.h_1, data.h_2 = conv(
-                data.h_1,
-                data.edge_index_2,
-                data.h_2,
-            )
+            if self.training and self.checkpoint_convs:
+                from torch.utils.checkpoint import checkpoint
+                data.h_1, data.h_2 = checkpoint(conv,data.h_1,data.edge_index_2,data.h_2,use_reentrant=False)
+            else:
+                data.h_1, data.h_2 = conv(data.h_1,data.edge_index_2,data.h_2)
 
         return backfill_scalar_aliases(data)
 

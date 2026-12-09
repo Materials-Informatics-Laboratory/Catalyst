@@ -14,12 +14,16 @@ __all__ = [
     "CatalystParameterError",
     "GNN",
     "GNNTask",
+    "StructuredNodeTask",
     "VectorChannelAdapter",
     "GraphMultiScalarAdapter",
     "build_task_model",
     "validate_task_batch",
     "task_from_parameters",
     "build_model",
+    "unwrap_feature_model",
+    "prediction_kwargs_from_parameters",
+    "accumulate_predictions_from_parameters",
 ]
 
 
@@ -31,12 +35,16 @@ def __getattr__(name):
     if name in {
         "GNN",
         "GNNTask",
+        "StructuredNodeTask",
         "VectorChannelAdapter",
         "GraphMultiScalarAdapter",
         "build_task_model",
         "validate_task_batch",
         "task_from_parameters",
         "build_model",
+        "unwrap_feature_model",
+        "prediction_kwargs_from_parameters",
+        "accumulate_predictions_from_parameters",
     }:
         from . import ml
         from .ml import gnn

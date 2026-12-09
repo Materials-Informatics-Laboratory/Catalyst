@@ -149,11 +149,18 @@ def attach_equivariant_input_aliases(data):
                 data.num_nodes = int(value.size(0))
 
     if _has_attr(data, "pos") and _has_attr(data, "edge_index") and not _has_attr(data, "shifts"):
-        data.shifts = torch.zeros(
-            (data.edge_index.size(1), 3),
-            dtype=torch.long,
-            device=data.edge_index.device,
+        # Image shifts must NOT be invented for periodic graphs. A zero-shift
+        # fallback would silently turn boundary-spanning edges into long bonds.
+        # Equivariant geometry routines reject missing periodic shifts explicitly.
+        periodic = _has_attr(data, "pbc") and bool(
+            torch.as_tensor(data.pbc, dtype=torch.bool).any().item()
         )
+        if not periodic:
+            data.shifts = torch.zeros(
+                (data.edge_index.size(1), 3),
+                dtype=torch.long,
+                device=data.edge_index.device,
+            )
 
     return data
 
@@ -329,7 +336,15 @@ class GNNBuilder(nn.Module):
         self.clone_gradient_input = bool(clone_gradient_input)
         self.force_enable_grad = bool(force_enable_grad)
 
-    def _forward_impl(self, data):
+    def _forward_features_impl(self, data):
+        """Run input preparation, encoding, and message passing only.
+
+        The returned graph object retains the final hidden representations
+        produced by the processor (for example ``h_1``, ``h_2``, and ``h_3``
+        for order-aware models).  The object is intentionally the same mutable
+        graph/Batch instance used by the normal forward pass so downstream
+        tooling can inspect or intervene on the representation before decoding.
+        """
         data = attach_input_aliases(data)
 
         if self.prepare_gradient:
@@ -339,16 +354,73 @@ class GNNBuilder(nn.Module):
                 clone=self.clone_gradient_input,
             )
 
+        previous_h_1 = getattr(data, "h_1", None)
+        previous_h_scalar = getattr(data, "h_scalar", None)
         data = self.encoder(data)
+        if _has_attr(data, "h_1") and (
+            isinstance(self.processor, (ScalarProcessor, OrderProcessor))
+            or (data.h_1 is not previous_h_1
+                and getattr(data, "h_scalar", None) is previous_h_scalar)
+        ):
+            # A reused Data object may still contain h_scalar from its previous
+            # forward. Refresh it BEFORE the processor too, or the initial
+            # attach_hidden_aliases() would overwrite the new encoder output.
+            data.h_scalar = data.h_1
         data = attach_hidden_aliases(data)
 
+        previous_h_1 = getattr(data, "h_1", None)
+        previous_h_scalar = getattr(data, "h_scalar", None)
         data = self.processor(data)
+        if _has_attr(data, "h_1") and (
+            isinstance(self.processor, (ScalarProcessor, OrderProcessor))
+            or (data.h_1 is not previous_h_1
+                and getattr(data, "h_scalar", None) is previous_h_scalar)
+        ):
+            # Order processors and custom h_1-only processors may replace h_1
+            # while leaving the encoder-era h_scalar alias untouched.
+            # If a custom/equivariant processor replaces h_scalar instead,
+            # preserve it as the authoritative representation, as before.
+            data.h_scalar = data.h_1
         data = attach_hidden_aliases(data)
         data = backfill_legacy_hidden_names(data)
+        return data
+
+    def forward_features(self, data):
+        """Return the post-processor, pre-decoder graph representation.
+
+        This public feature API is useful for representation analysis, transfer
+        learning, interpretability, and controlled latent interventions.  For
+        scalar-gradient models, gradients are enabled when required so the
+        returned representation remains connected to the configured gradient
+        input.
+        """
+        if self.prepare_gradient and self.force_enable_grad:
+            with torch.enable_grad():
+                return self._forward_features_impl(data)
+
+        return self._forward_features_impl(data)
+
+    def decode_features(self, data):
+        """Decode a graph object produced by :meth:`forward_features`.
+
+        Callers may modify supported hidden fields on ``data`` between
+        ``forward_features`` and ``decode_features`` to perform controlled
+        representation interventions while reusing the trained Catalyst decoder.
+        """
+        if self.prepare_gradient and self.force_enable_grad:
+            with torch.enable_grad():
+                return self.decoder(data)
 
         return self.decoder(data)
 
+    def _forward_impl(self, data):
+        data = self._forward_features_impl(data)
+        return self.decoder(data)
+
     def forward(self, data):
+        # Preserve the historical behavior exactly: for scalar-gradient models,
+        # the full encoder -> processor -> decoder path runs inside one
+        # torch.enable_grad() context.
         if self.prepare_gradient and self.force_enable_grad:
             with torch.enable_grad():
                 return self._forward_impl(data)
@@ -398,6 +470,16 @@ def _lazy_import_default_components():
         "EquivariantAtomicEncoder": EquivariantAtomicEncoder,
         "EquivariantDecoder": EquivariantDecoder,
     }
+
+
+def _configure_directional_encoder(equivariant_type, encoder_kwargs, processor_kwargs):
+    """Keep stock encoder vector width consistent with Cartesian backends."""
+    if str(equivariant_type).lower() in {"scalar_vector", "painn", "scalar_vector_tensor", "tensor_product", "many_body"}:
+        width=int(processor_kwargs.get("vector_channels",16))
+        if "vector_channels" in encoder_kwargs and int(encoder_kwargs["vector_channels"])!=width:
+            raise ValueError("Encoder/processor vector channel counts disagree")
+        encoder_kwargs.setdefault("vector_channels",width)
+    return encoder_kwargs
 
 
 def build_default_encoder(
@@ -674,6 +756,7 @@ class EquivariantGNN(GNNBuilder):
         processor_kwargs = dict(processor_kwargs or {})
         decoder_kwargs = dict(decoder_kwargs or {})
 
+        _configure_directional_encoder(equivariant_type,encoder_kwargs,processor_kwargs)
         encoder = build_default_encoder(
             "equivariant_atomic",
             dim=dim,
@@ -943,6 +1026,8 @@ def build_gnn_builder(
     decoder_kwargs = dict(decoder_kwargs or {})
 
     if encoder is None:
+        if str(encoder_type).lower() in {"equivariant", "equivariant_atomic", "atomic_equivariant", "egnn_atomic", "equivariant_atomistic"}:
+            _configure_directional_encoder(equivariant_type,encoder_kwargs,processor_kwargs)
         encoder = build_default_encoder(
             encoder_type,
             dim=dim,

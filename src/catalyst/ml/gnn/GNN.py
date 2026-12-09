@@ -1,7 +1,10 @@
 from ..utils.loss import loss_setup
 from ..utils.distributed import reduce_tensor, combine_dicts_across_gpus
 from ..utils.memory import optimizer_to
-from .modules.utils.predict import accumulate_predictions
+from .modules.utils.predict import (
+    prediction_kwargs_from_parameters,
+    accumulate_predictions_from_parameters,
+)
 from ...data.utils import load_dictionary, save_dictionary, safe_torch_load
 from .modules.utils.data_manager import setup_dataloader
 from ..utils.optimizer import set_optimizer
@@ -253,6 +256,10 @@ class GNN:
             for model_key, model_value in value.items():
                 if model_key in {"model", "optimizer", "scheduler", "loss_fn"}:
                     continue
+                if model_key == "structured_task" and not isinstance(model_value, dict):
+                    from dataclasses import asdict
+                    model_dict[model_key] = asdict(model_value)
+                    continue
                 if model_key == "optimizer_params" and isinstance(model_value, dict):
                     opt_cfg = {}
                     for opt_key, opt_value in model_value.items():
@@ -282,6 +289,20 @@ class GNN:
         self.optimizer_state = optimizer_state
 
     def set_optimizer_(self, parameters):
+        # GenericFeatureEncoder may create trainable MLPs on its first forward.
+        # An optimizer constructed first would silently omit those parameters.
+        from .modules.encoders.atomic_encoders import GenericFeatureEncoder
+        generic_encoders = [
+            module for module in self.model.modules()
+            if isinstance(module, GenericFeatureEncoder)
+        ]
+        for module in generic_encoders:
+            if module.embed_g_node is None or module.embed_a_node is None:
+                raise RuntimeError(
+                    "GenericFeatureEncoder has uninitialized trainable input MLPs. "
+                    "Supply x1_dim/x2_dim or run a representative forward "
+                    "before constructing the optimizer."
+                )
         params_group = parameters["model_dict"]["optimizer_params"]["params_group"]
         params_group["params"] = self.model.parameters()
         try:
@@ -291,6 +312,8 @@ class GNN:
             # serializable configuration dictionary.
             params_group.pop("params", None)
 
+        for module in generic_encoders:
+            module._optimizer_finalized = True
         optimizer_to(self.optimizer, self.device)
 
         use_amp = bool(parameters.get("device_dict", {}).get("use_amp", False))
@@ -835,61 +858,28 @@ class GNN:
     # -------------------------------------------------------------------------
 
     def _prediction_kwargs(self, parameters):
+        """Return configured ``accumulate_predictions`` keyword arguments.
+
+        Kept as a compatibility method on the training wrapper; the canonical
+        implementation is the public ``prediction_kwargs_from_parameters``
+        helper used by external inference/analysis tooling as well.
         """
-        Collect optional accumulate_predictions kwargs from the parameter dict.
-
-        Recommended config:
-
-            parameters["model_dict"]["prediction_params"] = {
-                "output_key": "vector",
-                "target_key": "target_vector",
-            }
-
-        For per-atom vector learning, also set:
-
-            parameters["model_dict"]["accumulate_loss"] = "node"
-        """
-        model_dict = parameters.get("model_dict", {})
-        loss_params = model_dict.get("loss_params", {}) or {}
-        prediction_params = model_dict.get("prediction_params", {}) or {}
-
-        allowed = {
-            "channel_mode",
-            "normalize_by",
-            "legacy_multichannel_shape",
-            "output_key",
-            "target_key",
-            "target_map",
-            "prefer_equivariant_key",
-        }
-
-        kwargs = {}
-
-        # Allow loss_params to carry these for backward compatibility, but let
-        # prediction_params override them.
-        for source in (loss_params, prediction_params):
-            for key in allowed:
-                # Optional prediction settings use None in Catalyst's default
-                # parameter tree to mean "unspecified". Do not forward those
-                # null placeholders: doing so would override the real defaults
-                # of accumulate_predictions(), e.g. channel_mode="target".
-                if key in source and source[key] is not None:
-                    kwargs[key] = source[key]
-
-        return kwargs
+        return prediction_kwargs_from_parameters(parameters)
 
     def _accumulate_predictions(self, pred, data, parameters, return_y=True, loss_tag=None):
-        if loss_tag is None:
-            loss_tag = parameters["model_dict"]["accumulate_loss"]
-
-        kwargs = self._prediction_kwargs(parameters)
-
-        return accumulate_predictions(
+        task = parameters["model_dict"].get("structured_task")
+        if isinstance(task, dict):
+            from .structured import StructuredNodeTask
+            task = StructuredNodeTask(**task)
+        if task is not None:
+            preds, y, vec = task.validate(pred, data, return_y=return_y)
+            return (preds, y, vec) if return_y else (preds, vec)
+        return accumulate_predictions_from_parameters(
             pred,
             data,
-            loss_tag,
+            parameters,
             return_y=return_y,
-            **kwargs,
+            loss_tag=loss_tag,
         )
 
     def _align_pred_and_target(self, preds, y):
@@ -948,7 +938,10 @@ class GNN:
             custom = None
 
         loss_params = parameters["model_dict"]["loss_params"]
-
+        if custom is None:
+            custom = parameters["model_dict"].get("loss_fn")
+        if parameters["model_dict"].get("structured_task") is not None and custom is None:
+            raise ValueError("Structured task requires a data-aware loss_fn")
         if custom is not None:
             return custom
 
@@ -1009,7 +1002,13 @@ class GNN:
             loss_total = loss_total + batch_loss.detach().to(dtype=torch.float64)
             batch_count += 1
 
+            if parameters["model_dict"].get("check_finite_loss", False) and not torch.isfinite(batch_loss):
+                raise FloatingPointError("Nonfinite batch loss")
             self.scaler.scale(batch_loss).backward()
+            clip = parameters["model_dict"].get("gradient_clip_norm")
+            if clip is not None:
+                self.scaler.unscale_(self.optimizer)
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), float(clip), error_if_nonfinite=True)
             self.scaler.step(self.optimizer)
             self.scaler.update()
 
@@ -1093,7 +1092,7 @@ class GNN:
                 "pred": values[0],
                 "y": values[1],
                 "loss": values[2],
-                "loss_fn": parameters["model_dict"]["accumulate_loss"],
+                "loss_fn": parameters["model_dict"].get("accumulate_loss", "structured"),
                 "vec": bool(vec),
             }
             if parameters["device_dict"].get("run_ddp", False):

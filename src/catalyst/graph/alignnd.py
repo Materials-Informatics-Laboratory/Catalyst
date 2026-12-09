@@ -8,6 +8,7 @@ from .graph import line_graph
 from .graph import dihedral_graph
 from joblib import Parallel, delayed
 import warnings
+import hashlib
 import numpy as np
 import torch
 
@@ -626,6 +627,242 @@ def _element_basis_for_structures(structures, use_pt=False):
 
 
 # -----------------------------------------------------------------------------
+# Persistent ASE structure identifiers (independent of graph representation)
+# -----------------------------------------------------------------------------
+
+STRUCTURE_GID_SCHEME = "ase-ordered-exact-sha256-v1"
+
+
+def generate_structure_gid(atoms):
+    """Return a 64-character hexadecimal ID for an ordered ASE configuration.
+
+    Hashes atomic numbers, Cartesian positions (angstrom), cell and PBC using
+    fixed-width, little-endian arrays. Floating-point signed zero is normalized.
+    This is an exact configuration ID, not a symmetry/structure matcher: changes
+    in atom ordering, coordinates, cell or PBC can change the ID. Calculator
+    results, Atoms.info, graph parameters and reaction membership are excluded.
+    """
+    n_atoms = len(atoms)
+    numbers = np.asarray(atoms.get_atomic_numbers(), dtype='<i8')
+    positions = np.array(atoms.get_positions(), dtype='<f8', order='C', copy=True)
+    cell = np.array(atoms.cell.array, dtype='<f8', order='C', copy=True)
+    pbc = np.asarray(atoms.pbc, dtype=np.uint8)
+    if numbers.shape != (n_atoms,) or positions.shape != (n_atoms, 3):
+        raise ValueError("Invalid atomic numbers or positions for structure GID.")
+    if cell.shape != (3, 3) or pbc.shape != (3,):
+        raise ValueError("Invalid cell or PBC for structure GID.")
+    if not np.isfinite(positions).all() or not np.isfinite(cell).all():
+        raise ValueError("Non-finite coordinates or cell cannot be hashed.")
+    positions[positions == 0] = 0.0
+    cell[cell == 0] = 0.0
+    digest = hashlib.sha256()
+    digest.update(STRUCTURE_GID_SCHEME.encode('ascii') + b'\x00')
+    digest.update(np.asarray([n_atoms], dtype='<i8').tobytes())
+    for field in (numbers, positions, cell, pbc):
+        digest.update(field.tobytes(order='C'))
+    return digest.hexdigest()
+
+
+GRAPH_GID_SCHEME = 'catalyst-alignnd-ordered-graph-sha256-v1'
+
+
+def _hash_graph_field(digest, name, value, dtype):
+    """Encode field names, presence, shape and values unambiguously."""
+    digest.update(name.encode('ascii') + b'\x00')
+    if value is None:
+        digest.update(b'\x00')
+        return
+    digest.update(b'\x01')
+    if hasattr(value, 'detach'):
+        value = value.detach().cpu().numpy()
+    arr = np.asarray(value, dtype=dtype)
+    if arr.dtype.kind == 'f':
+        if not np.isfinite(arr).all():
+            raise ValueError(f'Non-finite graph field: {name}')
+        if np.any((arr == 0) & np.signbit(arr)):
+            arr = arr.copy()
+            arr[arr == 0] = 0.0
+    digest.update(arr.dtype.str.encode('ascii') + b'\x00')
+    digest.update(np.asarray([arr.ndim, *arr.shape], dtype='<i8').tobytes())
+    digest.update(arr.tobytes(order='C'))
+
+
+def generate_constituent_gid(x_atm, components, element_numbers):
+    """Identify a local ordered ALIGNNd representation, before index offsets.
+
+    Hash the actual encoded features, local connectivity, periodic image shifts,
+    species-channel basis, effective cutoff/k, and available equivariant fields.
+    None and an empty array are distinct. The identifier excludes reaction
+    membership, storage flags, labels/energies, and legacy GIDs. Effective
+    cutoff/k are deliberately included even if two settings yield identical edges.
+    This is an exact ordered representation ID, not a graph-isomorphism hash.
+    """
+    digest = hashlib.sha256(GRAPH_GID_SCHEME.encode('ascii') + b'\x00')
+    fields = (
+        ('element_numbers', element_numbers, '<i8'),
+        ('cutoff_used', components['cutoff_used'], '<f8'),
+        ('k_used', components['k_used'], '<i8'),
+        ('x_atm', x_atm, '<f4'),
+        ('edge_index_G', components['edge_index_G'], '<i8'),
+        ('x_bnd', components['x_bnd'], '<f4'),
+        ('shifts', components['edge_shifts'], '<i8'),
+        ('edge_index_A', components.get('edge_index_A'), '<i8'),
+        ('x_ang', components.get('x_ang'), '<f4'),
+        ('mask_dih_ang', components.get('mask_dih_ang'), '|u1'),
+    )
+    for name, value, dtype in fields:
+        _hash_graph_field(digest, name, value, dtype)
+    eq = components.get('equivariant_fields') or {}
+    _hash_graph_field(digest, 'equivariant_present', bool(eq), '|u1')
+    if eq:
+        # Hash fields actually retained by both global builders, with local IDs.
+        for name, dtype in (
+            ('z', '<i8'), ('pos', '<f4'), ('edge_index', '<i8'),
+            ('edge_vec', '<f4'), ('edge_dist', '<f4'), ('cell', '<f4'),
+            ('pbc', '|u1'), ('global_atom_indices', '<i8'),
+        ):
+            value = eq.get(name)
+            if name == 'global_atom_indices' and value is None:
+                value = np.arange(len(x_atm), dtype=np.int64)
+            if value is None:
+                raise ValueError(f'Missing equivariant graph field: {name}')
+            _hash_graph_field(digest, 'eq_' + name, value, dtype)
+    return digest.hexdigest()
+
+
+def _gid_numpy(value):
+    if hasattr(value, 'detach'):
+        value = value.detach().cpu().numpy()
+    return np.asarray(value)
+
+
+def _gid_boundaries(graph, amounts_name, field_name, n):
+    amounts = getattr(graph, amounts_name, None)
+    field = getattr(graph, field_name, None)
+    if amounts is None or field is None:
+        raise ValueError(f'Missing {amounts_name} or {field_name} for GID backfill.')
+    ends = _gid_numpy(amounts)
+    if ends.shape != (n,) or ends.dtype.kind not in 'iu':
+        raise ValueError(f'Invalid {amounts_name}; expected {n} cumulative integers.')
+    ends = np.concatenate(([0], ends.astype(np.int64)))
+    if np.any(np.diff(ends) < 0) or ends[-1] != len(field):
+        raise ValueError(f'{amounts_name} does not partition {field_name}.')
+    return ends
+
+
+def _gid_local_edges(value, span, offset, n_local, name):
+    local = _gid_numpy(value)[:, span] - offset
+    if local.size and (local.min() < 0 or local.max() >= n_local):
+        raise ValueError(f'{name} contains indices outside its constituent.')
+    return local
+
+
+def backfill_realignnd_constituent_gids(graph, structures=None, *,
+                                      element_numbers=None, cutoffs_used=None,
+                                      ks_used=None):
+    """Backfill both ID levels on a single unbatched saved ReALIGNNd graph.
+
+    Original ASE structures are needed for exact structure IDs, and the original
+    channel basis and effective cutoff/k are required for graph IDs. If these
+    metadata are absent, supply them explicitly; do not guess from graph width.
+    Graph features are sliced directly, without generating new neighbor lists.
+    Legacy reaction GID and graph tensors are not modified. Old v1 structure-only
+    constituent_gids are verified and migrated to constituent_structure_gids.
+    """
+    stored = getattr(graph, 'atoms', None)
+    if structures is None:
+        if stored is None:
+            raise ValueError('Supply the original ordered ASE structures.')
+        structures = stored
+    if hasattr(structures, 'get_atomic_numbers'):
+        raise ValueError('Expected a sequence of constituent ASE structures.')
+    structures = list(structures)
+    n = len(structures)
+    if n == 0:
+        raise ValueError('At least one constituent is required.')
+    ab = _gid_boundaries(graph, 'atm_amounts', 'x_atm', n)
+    bb = _gid_boundaries(graph, 'bnd_amounts', 'x_bnd', n)
+    if not np.array_equal(np.diff(ab), [len(a) for a in structures]):
+        raise ValueError('Constituent counts/order disagree with graph.atm_amounts.')
+    sid = [generate_structure_gid(a) for a in structures]
+    if stored is not None:
+        if hasattr(stored, 'get_atomic_numbers') or sid != [generate_structure_gid(a) for a in stored]:
+            raise ValueError('Supplied structures disagree with stored graph.atoms.')
+    old_sid = getattr(graph, 'constituent_structure_gids', None)
+    old_gid = getattr(graph, 'constituent_gids', None)
+    old_scheme = getattr(graph, 'graph_gid_scheme', None)
+    if old_scheme is not None and old_scheme != GRAPH_GID_SCHEME:
+        raise ValueError('Unrecognized graph GID scheme; refusing to overwrite.')
+    if old_sid is None and old_gid is not None and old_scheme is None:
+        old_sid = old_gid  # v1 stored structure IDs under constituent_gids
+    if old_sid is not None and list(old_sid) != sid:
+        raise ValueError('Existing structure IDs disagree with supplied structures.')
+    z = getattr(graph, 'z', None)
+    pos = getattr(graph, 'pos', None)
+    if z is not None and not np.array_equal(_gid_numpy(z).reshape(-1), np.concatenate([a.get_atomic_numbers() for a in structures])):
+        raise ValueError('Constituent species/order disagree with graph.z.')
+    if pos is not None:
+        p = _gid_numpy(pos)
+        expected = np.concatenate([a.get_positions() for a in structures])
+        if p.shape != expected.shape or not np.allclose(p, expected.astype(p.dtype), rtol=0, atol=1e-6):
+            raise ValueError('Constituent positions disagree with graph.pos.')
+    basis = element_numbers if element_numbers is not None else getattr(graph, 'graph_element_numbers', None)
+    if basis is None:
+        raise ValueError('Supply the original element_numbers (ordered atomic-number channel basis).')
+    basis = _gid_numpy(basis)
+    if basis.ndim != 1 or len(basis) != graph.x_atm.shape[1] or basis.dtype.kind not in 'iu' or len(np.unique(basis)) != len(basis):
+        raise ValueError('Invalid element_numbers for x_atm.')
+    # Validate species channels even when equivariant z was not stored.
+    numbers = np.concatenate([a.get_atomic_numbers() for a in structures])
+    features = _gid_numpy(graph.x_atm)
+    nonzero = features != 0
+    if not np.all(nonzero.sum(axis=1) == 1) or not np.array_equal(basis[np.argmax(nonzero, axis=1)], numbers):
+        raise ValueError('Original ASE species/order or element basis disagrees with x_atm.')
+    cutoffs = cutoffs_used if cutoffs_used is not None else getattr(graph, 'graph_cutoffs_used', None)
+    ks = ks_used if ks_used is not None else getattr(graph, 'graph_ks_used', None)
+    if cutoffs is None or ks is None or len(cutoffs) != n or len(ks) != n:
+        raise ValueError('Supply original effective cutoffs_used and ks_used, one per constituent.')
+    has_angles = getattr(graph, 'x_ang', None) is not None
+    cb = _gid_boundaries(graph, 'ang_amounts', 'x_ang', n) if has_angles else None
+    if getattr(graph, 'shifts', None) is None:
+        raise ValueError('Original periodic image shifts are needed for graph GID backfill.')
+    eq_present = pos is not None
+    gids = []
+    for i in range(n):
+        a, b = int(ab[i]), int(ab[i+1])
+        u, v = int(bb[i]), int(bb[i+1])
+        sl_a, sl_b = slice(a,b), slice(u,v)
+        comp = dict(cutoff_used=float(cutoffs[i]), k_used=int(ks[i]),
+                    edge_index_G=_gid_local_edges(graph.edge_index_G, sl_b, a, b-a, 'edge_index_G'),
+                    x_bnd=graph.x_bnd[sl_b], edge_shifts=graph.shifts[sl_b],
+                    edge_index_A=None, x_ang=None, mask_dih_ang=None,
+                    equivariant_fields={})
+        if has_angles:
+            sl_c = slice(int(cb[i]), int(cb[i+1]))
+            comp.update(edge_index_A=_gid_local_edges(graph.edge_index_A, sl_c, u, v-u, 'edge_index_A'),
+                        x_ang=graph.x_ang[sl_c], mask_dih_ang=graph.mask_dih_ang[sl_c])
+        if eq_present:
+            # ReALIGNNd concatenates atom/edge fields and stacks cell/PBC.
+            comp['equivariant_fields'] = dict(
+                z=graph.z[sl_a], pos=graph.pos[sl_a],
+                edge_index=_gid_local_edges(graph.edge_index, sl_b, a, b-a, 'edge_index'),
+                edge_vec=graph.edge_vec[sl_b], edge_dist=graph.edge_dist[sl_b],
+                cell=graph.cell[i], pbc=graph.pbc[i],
+                global_atom_indices=graph.global_atom_indices[sl_a] - a)
+            if not np.allclose(_gid_numpy(graph.cell[i]).reshape(3,3), np.asarray(structures[i].cell.array), rtol=1e-6, atol=1e-6) or not np.array_equal(_gid_numpy(graph.pbc[i]).reshape(3), structures[i].pbc):
+                raise ValueError('Original ASE cell/PBC disagrees with saved graph.')
+        gids.append(generate_constituent_gid(graph.x_atm[sl_a], comp, basis))
+    if old_scheme == GRAPH_GID_SCHEME and old_gid is not None and list(old_gid) != gids:
+        raise ValueError('Existing graph IDs disagree with recomputed graph IDs.')
+    graph.constituent_structure_gids = sid
+    graph.constituent_gids = gids
+    graph.structure_gid_scheme = STRUCTURE_GID_SCHEME
+    graph.graph_gid_scheme = GRAPH_GID_SCHEME
+    graph.graph_element_numbers = basis.tolist()
+    return graph
+
+
+# -----------------------------------------------------------------------------
 # Global graph builders
 # -----------------------------------------------------------------------------
 
@@ -714,6 +951,12 @@ def alignnd(atoms, neighbor_params, dihedral=False, store_atoms=False, use_pt=Fa
     for _periodicity_key, _periodicity_value in data.graph_periodicity.items():
         setattr(data, f'graph_{_periodicity_key}', _periodicity_value)
     data.generate_gid()
+    # Add persistent structure metadata only after the legacy graph GID.
+    data.structure_gid = generate_structure_gid(atoms)
+    data.graph_gid = generate_constituent_gid(x_atm, components, elems_array)
+    data.structure_gid_scheme = STRUCTURE_GID_SCHEME
+    data.graph_gid_scheme = GRAPH_GID_SCHEME
+    data.graph_element_numbers = elems_array.tolist()
     return data
 
 
@@ -771,6 +1014,8 @@ def realignnd(structures, neighbor_params, dihedral=False, store_atoms=False,
     ks_used = []
     attempts_used = []
     periodicity_used = []
+    constituent_gids = []
+    constituent_structure_gids = []
 
     for structure_index, atoms in enumerate(structures):
         x_atm = _build_atom_features_from_basis(atoms, elems_array, atom_labels=atom_labels)
@@ -792,6 +1037,10 @@ def realignnd(structures, neighbor_params, dihedral=False, store_atoms=False,
             context=f'realignnd structure {structure_index}',
             include_equivariant_fields=include_equivariant_fields,
         )
+
+        # Hash the independent graph before any reaction-specific offsets.
+        constituent_gids.append(generate_constituent_gid(x_atm, components, elems_array))
+        constituent_structure_gids.append(generate_structure_gid(atoms))
 
         edge_index_G = components['edge_index_G'] + atom_offset
         f_edge_index_G.append(edge_index_G)
@@ -905,6 +1154,13 @@ def realignnd(structures, neighbor_params, dihedral=False, store_atoms=False,
     data.graph_build_attempts = attempts_used
     data.graph_periodicity = periodicity_used
     data.generate_gid()
+    # Keep the existing reaction GID unchanged. IDs follow the input order
+    # and align one-to-one with the cumulative atom/bond/angle boundaries.
+    data.constituent_gids = constituent_gids
+    data.constituent_structure_gids = constituent_structure_gids
+    data.structure_gid_scheme = STRUCTURE_GID_SCHEME
+    data.graph_gid_scheme = GRAPH_GID_SCHEME
+    data.graph_element_numbers = elems_array.tolist()
     return data
 
 
