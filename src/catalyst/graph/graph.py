@@ -841,16 +841,17 @@ class Atomic_Graph_Data(Data):
     existing legacy/global-index behavior.
     """
 
+    # PyG Batch.to_data_list() creates an empty instance before restoring fields.
     def __init__(self,
-                 atoms,
-                 edge_index_G,
-                 edge_index_A,
-                 x_atm,
-                 x_bnd,
-                 x_ang,
-                 atm_amounts,
-                 bnd_amounts,
-                 ang_amounts,
+                 atoms=None,
+                 edge_index_G=None,
+                 edge_index_A=None,
+                 x_atm=None,
+                 x_bnd=None,
+                 x_ang=None,
+                 atm_amounts=None,
+                 bnd_amounts=None,
+                 ang_amounts=None,
                  mask_dih_ang=None,
                  z=None,
                  pos=None,
