@@ -439,6 +439,8 @@ These are defined in:
 from catalyst.ml.gnn import GNNTask
 ```
 
+Catalyst also supports `StructuredNodeTask` as a separate, opt-in task contract for named node-level tensors with application-defined shapes and losses.
+
 A task controls four things that must agree during training:
 
 1. The model output type.
@@ -651,6 +653,77 @@ Examples:
 
 This task is experimental in the current release.
 
+### `StructuredNodeTask`
+
+Use `StructuredNodeTask` when each node has structured targets that cannot be represented by a single scalar or one 3D vector.
+
+Examples:
+
+- multiple named atomic properties,
+- per-node matrices or higher-order tensors,
+- multiple channels of local vector or tensor data,
+- spectral or state-resolved node-level predictions.
+
+Expected prediction and target format:
+
+```text
+prediction = {"field_a": tensor, "field_b": tensor, ...}
+target = {"field_a": tensor, "field_b": tensor, ...}
+```
+
+Each named tensor has an explicitly declared node axis. For example:
+
+```text
+[N, K]      -> node axis = 0
+[M, N, K]   -> node axis = 1
+[N, 3, 3]   -> node axis = 0
+```
+
+where `N` is the total number of nodes in the batch. The other dimensions are application-defined.
+
+Example:
+
+```python
+from catalyst.ml.gnn import StructuredNodeTask
+
+task = StructuredNodeTask(
+    prediction_axes={"field": 1},
+    target_axes={"field": 1},
+    target_key="targets",
+    node_key="pos",
+)
+```
+
+The model must return a named tensor mapping, and the graph or batch must supply the corresponding target mapping in `data.targets`. Prediction and target names may differ if the custom loss accounts for those differences.
+
+The task validates that each declared tensor has the correct node count along its specified axis. It does not pool predictions, enforce geometric equivariance, infer the remaining dimensions, or define the physical loss.
+
+A custom data-aware loss is required:
+
+```python
+def objective(preds, y, vec, data, loss_params):
+    return (preds["field"] - y["field"]).square().mean()
+```
+
+Configure the task through the GNN backend's runtime `model_dict`, rather than `GNNTask` or `build_task_model`:
+
+```python
+parameters["model_dict"]["structured_task"] = task
+parameters["model_dict"]["loss_fn"] = objective
+```
+
+For an existing `GNN` instance with its optimizer and loaders configured:
+
+```python
+train_loss = engine.train({"params": parameters})
+validation_loss = engine.validate(parameters)
+predictions = engine.predict(parameters)
+```
+
+The same custom loss is used during training and validation. Prediction does not require target tensors. The loss must return a scalar tensor and is responsible for matching tensor shapes, selecting channels, applying masks or weights, and defining any application-specific physical constraints.
+
+`StructuredNodeTask` is a separate backend contract, not a `GNNTask` factory method. The task and callable loss should be attached to the runtime parameter mapping in Python; they are not declared keys in the current strict configuration schema. When using PyG batching, the application must ensure that each structured target is collated along its declared node axis (for example, by defining the appropriate `__cat_dim__` behavior). Catalyst validates the resulting batch but does not automatically change its collation rules.
+
 ---
 
 ## Task summary
@@ -663,6 +736,7 @@ This task is experimental in the current release.
 | `node_vector` | Node | `[N, 3]` | Forces, local vector field | `node` |
 | `graph_vector` | Graph | `[B, 3]` | Dipole, polarization, global vector | `exact` |
 | `scalar_gradient` | Node/gradient | Usually `[N, 3]` target | Forces from scalar potential | `node` |
+| `StructuredNodeTask` | Node | Named tensors with declared node axes | Structured atomic properties, matrices, spectra | Custom data-aware loss |
 
 ---
 
